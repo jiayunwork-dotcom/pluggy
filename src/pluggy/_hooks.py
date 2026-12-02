@@ -9,12 +9,15 @@ from collections.abc import Mapping
 from collections.abc import Sequence
 from collections.abc import Set
 import inspect
+from itertools import count
 import sys
+from threading import Lock
 from types import ModuleType
 from typing import Any
 from typing import Callable
 from typing import Final
 from typing import final
+from typing import NamedTuple
 from typing import Optional
 from typing import overload
 from typing import TYPE_CHECKING
@@ -44,6 +47,9 @@ class HookspecOpts(TypedDict):
     firstresult: bool
     #: Whether the hook is :ref:`historic <historic>`.
     historic: bool
+    #: Whether the hook's historic calls are :ref:`scoped to audiences
+    #: <scoped_history>`.
+    scoped_history: bool
     #: Whether the hook :ref:`warns when implemented <warn_on_impl>`.
     warn_on_impl: Warning | None
     #: Whether the hook warns when :ref:`certain arguments are requested
@@ -94,6 +100,7 @@ class HookspecMarker:
         function: _F,
         firstresult: bool = False,
         historic: bool = False,
+        scoped_history: bool = False,
         warn_on_impl: Warning | None = None,
         warn_on_impl_args: Mapping[str, Warning] | None = None,
     ) -> _F: ...
@@ -104,6 +111,7 @@ class HookspecMarker:
         function: None = ...,
         firstresult: bool = ...,
         historic: bool = ...,
+        scoped_history: bool = ...,
         warn_on_impl: Warning | None = ...,
         warn_on_impl_args: Mapping[str, Warning] | None = ...,
     ) -> Callable[[_F], _F]: ...
@@ -113,6 +121,7 @@ class HookspecMarker:
         function: _F | None = None,
         firstresult: bool = False,
         historic: bool = False,
+        scoped_history: bool = False,
         warn_on_impl: Warning | None = None,
         warn_on_impl_args: Mapping[str, Warning] | None = None,
     ) -> _F | Callable[[_F], _F]:
@@ -131,6 +140,12 @@ class HookspecMarker:
             If ``True``, every call to the hook will be memorized and replayed
             on plugins registered after the call was made. See :ref:`historic`.
 
+        :param scoped_history:
+            If ``True``, historic calls carry an ``audience`` name and are only
+            replayed on, and delivered to, implementations whose plugin was
+            registered with a matching ``historic_audiences`` entry. Can only
+            be enabled together with ``historic``. See :ref:`scoped_history`.
+
         :param warn_on_impl:
             If given, every implementation of this hook will trigger the given
             warning. See :ref:`warn_on_impl`.
@@ -146,9 +161,14 @@ class HookspecMarker:
         def setattr_hookspec_opts(func: _F) -> _F:
             if historic and firstresult:
                 raise ValueError("cannot have a historic firstresult hook")
+            if scoped_history and not historic:
+                raise ValueError(
+                    "scoped_history can only be enabled on a historic hook"
+                )
             opts: HookspecOpts = {
                 "firstresult": firstresult,
                 "historic": historic,
+                "scoped_history": scoped_history,
                 "warn_on_impl": warn_on_impl,
                 "warn_on_impl_args": warn_on_impl_args,
             }
@@ -375,7 +395,25 @@ _HookRelay = HookRelay
 
 
 _CallHistory = list[tuple[Mapping[str, object], Optional[Callable[[Any], None]]]]
+_ScopedCallHistory = list["_ScopedCallHistoryEntry"]
 
+
+class _ScopedCallHistoryEntry(NamedTuple):
+    """A memorized call of a scoped historic hook.
+
+    In addition to the regular historic call data, remembers the audience
+    the call was published to, the plugin objects that were excluded from
+    that particular call via :meth:`PluginManager.subset_hook_caller`, and
+    the delivery tokens of the implementations that already received the call
+    live. A later registration whose implementation is among them must not
+    receive the same call again through history replay.
+    """
+
+    kwargs: Mapping[str, object]
+    result_callback: Callable[[Any], None] | None
+    audience: str
+    excluded_plugins: frozenset[_Plugin]
+    delivered_tokens: frozenset[int]
 
 class HookCaller:
     """A caller of all registered implementations of a hook specification."""
@@ -386,6 +424,8 @@ class HookCaller:
         "_hookexec",
         "_hookimpls",
         "_call_history",
+        "_scoped_call_history",
+        "_history_lock",
     )
 
     def __init__(
@@ -408,6 +448,10 @@ class HookCaller:
         # 6. tryfirst wrappers
         self._hookimpls: Final[list[HookImpl]] = []
         self._call_history: _CallHistory | None = None
+        self._scoped_call_history: _ScopedCallHistory | None = None
+        # Serializes history bookkeeping against concurrent registrations and
+        # historic calls. The actual hook execution happens outside the lock.
+        self._history_lock: Final = Lock()
         # TODO: Document, or make private.
         self.spec: HookSpec | None = None
         if specmodule_or_class is not None:
@@ -431,11 +475,30 @@ class HookCaller:
             )
         self.spec = HookSpec(specmodule_or_class, self.name, spec_opts)
         if spec_opts.get("historic"):
-            self._call_history = []
+            if spec_opts.get("scoped_history"):
+                self._scoped_call_history = []
+            else:
+                self._call_history = []
 
     def is_historic(self) -> bool:
         """Whether this caller is :ref:`historic <historic>`."""
-        return self._call_history is not None
+        return self._call_history is not None or self._scoped_call_history is not None
+
+    def is_scoped_history(self) -> bool:
+        """Whether this caller's history is :ref:`scoped to audiences
+        <scoped_history>`."""
+        return self.spec is not None and bool(
+            self.spec.opts.get("scoped_history", False)
+        )
+
+    @property
+    def _excluded_plugins(self) -> frozenset[_Plugin]:
+        """Plugin objects excluded from this caller's calls.
+
+        Only :class:`_SubsetHookCaller` instances exclude plugins; a regular
+        :class:`HookCaller` delivers to every registered implementation.
+        """
+        return frozenset()
 
     def _remove_plugin(self, plugin: _Plugin) -> None:
         for i, method in enumerate(self._hookimpls):
@@ -515,6 +578,8 @@ class HookCaller:
         self,
         result_callback: Callable[[Any], None] | None = None,
         kwargs: Mapping[str, object] | None = None,
+        *,
+        audience: str | None = None,
     ) -> None:
         """Call the hook with given ``kwargs`` for all registered plugins and
         for all plugins which will be registered afterwards, see
@@ -523,15 +588,62 @@ class HookCaller:
         :param result_callback:
             If provided, will be called for each non-``None`` result obtained
             from a hook implementation.
+        :param audience:
+            For a :ref:`scoped historic <scoped_history>` hook, the name of
+            the audience this call is published to. It is required and must be
+            a non-empty string; the call is delivered live and replayed later
+            only on implementations whose plugin subscribed to the audience
+            at registration time. Passing an audience to a hook without
+            scoped history, or omitting it on a scoped historic hook, raises
+            :exc:`ValueError` and does nothing.
         """
-        assert self._call_history is not None
+        assert self.is_historic()
+        scoped = self.is_scoped_history()
+        if scoped:
+            if not isinstance(audience, str) or not audience:
+                raise ValueError(
+                    "call_historic() on a scoped historic hook "
+                    f"{self.name!r} requires a non-empty 'audience' string, "
+                    f"got {audience!r}"
+                )
+        elif audience is not None:
+            raise ValueError(
+                "call_historic() got an 'audience' but hook "
+                f"{self.name!r} is not a scoped historic hook"
+            )
         kwargs = kwargs or {}
         self._verify_all_args_are_provided(kwargs)
-        self._call_history.append((kwargs, result_callback))
+        with self._history_lock:
+            if scoped:
+                assert self._scoped_call_history is not None
+                assert audience is not None
+                # Snapshot under the lock so a concurrent registration cannot
+                # deliver the same call both live and through history replay.
+                snapshot = self._hookimpls.copy()
+                delivered = [
+                    impl
+                    for impl in snapshot
+                    if audience in impl.historic_audiences
+                    and impl.plugin not in self._excluded_plugins
+                ]
+                self._scoped_call_history.append(
+                    _ScopedCallHistoryEntry(
+                        kwargs,
+                        result_callback,
+                        audience,
+                        self._excluded_plugins,
+                        frozenset(impl._delivery_token for impl in delivered),
+                    )
+                )
+                hookimpls = delivered
+            else:
+                assert self._call_history is not None
+                self._call_history.append((kwargs, result_callback))
+                hookimpls = self._hookimpls.copy()
         # Historizing hooks don't return results.
         # Remember firstresult isn't compatible with historic.
         # Copy because plugins may register other plugins during iteration (#438).
-        res = self._hookexec(self.name, self._hookimpls.copy(), kwargs, False)
+        res = self._hookexec(self.name, hookimpls, kwargs, False)
         if result_callback is None:
             return
         if isinstance(res, list):
@@ -574,14 +686,71 @@ class HookCaller:
 
     def _maybe_apply_history(self, method: HookImpl) -> None:
         """Apply call history to a new hookimpl if it is marked as historic."""
-        if self.is_historic():
-            assert self._call_history is not None
-            for kwargs, result_callback in self._call_history:
-                res = self._hookexec(self.name, [method], kwargs, False)
-                if res and result_callback is not None:
-                    # XXX: remember firstresult isn't compat with historic
+        if not self.is_historic():
+            return
+        if self.is_scoped_history():
+            self._apply_scoped_history(method)
+            return
+        assert self._call_history is not None
+        for kwargs, result_callback in self._call_history:
+            res = self._hookexec(self.name, [method], kwargs, False)
+            if res and result_callback is not None:
+                # XXX: remember firstresult isn't compat with historic
+                assert isinstance(res, list)
+                result_callback(res[0])
+
+    def _apply_scoped_history(self, method: HookImpl) -> None:
+        """Replay the scoped history owed to a newly registered hookimpl and
+        make the implementation visible to live calls afterwards.
+
+        Only memorized calls published to an audience the plugin subscribed
+        to, and which did not exclude this particular plugin object, are
+        replayed. The implementation is appended to the caller inside the same
+        critical section as the final history check, so a publication racing
+        the end of the registration is either still replayed here or reaches
+        the implementation live, never both and never neither.
+        """
+        history = self._scoped_call_history
+        assert history is not None
+        method_token = method._delivery_token
+        # Index of the first history entry not yet replayed for this impl.
+        next_index = 0
+        while True:
+            with self._history_lock:
+                # Entries to consider on this pass, and the history length at
+                # the moment they were snapshotted.
+                entries = history[next_index:]
+                stable_length = len(history)
+            for entry in entries:
+                if (
+                    entry.audience not in method.historic_audiences
+                    or method.plugin in entry.excluded_plugins
+                    # The call already reached this implementation live: a
+                    # registration that makes it visible concurrently with the
+                    # publication must not replay the very same call.
+                    or method_token in entry.delivered_tokens
+                ):
+                    continue
+                # Hook execution happens without the lock: a stuck replay
+                # does not block other threads from publishing new calls.
+                res = self._hookexec(self.name, [method], entry.kwargs, False)
+                if res and entry.result_callback is not None:
                     assert isinstance(res, list)
-                    result_callback(res[0])
+                    entry.result_callback(res[0])
+            with self._history_lock:
+                if len(history) == stable_length:
+                    # No call was published while the replay ran. Append the
+                    # implementation while still holding the lock: any later
+                    # publication snapshots it and delivers live, and nothing
+                    # can slip in between the stability check and the append.
+                    self._hookimpls.append(method)
+                    return
+                # New entries appeared during the replay. The ones just
+                # processed occupy history[:stable_length]; advance the cursor
+                # there so the next pass drains only the fresh entries. Entries
+                # already delivered live to this impl are skipped via
+                # delivered_tokens above.
+                next_index = stable_length
 
 
 # Historical name (pluggy<=1.2), kept for backward compatibility.
@@ -612,6 +781,9 @@ class _SubsetHookCaller(HookCaller):
         self._remove_plugins = remove_plugins
         self.name = orig.name  # type: ignore[misc]
         self._hookexec = orig._hookexec  # type: ignore[misc]
+        # Share the original's lock so historic calls made through this proxy
+        # are serialized against registrations and calls on the original.
+        self._history_lock = orig._history_lock  # type: ignore[misc]
 
     @property  # type: ignore[misc]
     def _hookimpls(self) -> list[HookImpl]:
@@ -629,6 +801,16 @@ class _SubsetHookCaller(HookCaller):
     def _call_history(self) -> _CallHistory | None:  # type: ignore[override]
         return self._orig._call_history
 
+    @property
+    def _scoped_call_history(  # type: ignore[override]
+        self,
+    ) -> _ScopedCallHistory | None:
+        return self._orig._scoped_call_history
+
+    @property
+    def _excluded_plugins(self) -> frozenset[_Plugin]:
+        return frozenset(self._remove_plugins)
+
     def __repr__(self) -> str:
         return f"<_SubsetHookCaller {self.name!r}>"
 
@@ -636,6 +818,11 @@ class _SubsetHookCaller(HookCaller):
 @final
 class HookImpl:
     """A hook implementation in a :class:`HookCaller`."""
+
+    # Monotonic per-instance token. It identifies a concrete registration
+    # without relying on ``id()``, whose value can be reused after an object is
+    # garbage collected. A fresh registration always gets a fresh token.
+    _sequence = count()
 
     __slots__ = (
         "function",
@@ -649,6 +836,8 @@ class HookImpl:
         "optionalhook",
         "tryfirst",
         "trylast",
+        "historic_audiences",
+        "_token",
     )
 
     def __init__(
@@ -657,6 +846,7 @@ class HookImpl:
         plugin_name: str,
         function: _HookImplFunction[object],
         hook_impl_opts: HookimplOpts,
+        historic_audiences: tuple[str, ...] = (),
     ) -> None:
         """:meta private:"""
         #: The hook implementation function.
@@ -686,6 +876,16 @@ class HookImpl:
         #: Whether to try to order this hook implementation :ref:`last
         #: <callorder>`.
         self.trylast: Final = hook_impl_opts["trylast"]
+        #: The scoped-history audiences the owning plugin subscribed to at
+        #: registration time. Empty for regular hooks and historic hooks
+        #: without scoped history.
+        self.historic_audiences: Final = historic_audiences
+        self._token: Final = next(self._sequence)
+
+    @property
+    def _delivery_token(self) -> int:
+        """Stable identity used to avoid duplicate scoped-history delivery."""
+        return self._token
 
     def __repr__(self) -> str:
         return f"<HookImpl plugin_name={self.plugin_name!r}, plugin={self.plugin!r}>"

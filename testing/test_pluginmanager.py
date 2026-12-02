@@ -3,6 +3,7 @@
 """
 
 import importlib.metadata
+import threading
 from typing import Any
 
 import pytest
@@ -293,6 +294,684 @@ def test_historic_with_subset_hook_caller(pm: PluginManager) -> None:
 
     pm.register(Plugin())
     assert out == [10, 1]
+
+
+# ---------------------------------------------------------------------------
+# scoped historic hooks
+# ---------------------------------------------------------------------------
+
+
+def test_scoped_history_requires_historic() -> None:
+    """scoped_history can only be enabled together with historic."""
+    with pytest.raises(ValueError, match="scoped_history can only be enabled"):
+
+        class Hooks:
+            @hookspec(scoped_history=True)
+            def he_method1(self, arg): ...
+
+
+def test_scoped_history_invalid_register_audiences(pm: PluginManager) -> None:
+    class Hooks:
+        @hookspec(historic=True, scoped_history=True)
+        def he_method1(self, arg): ...
+
+    pm.add_hookspecs(Hooks)
+
+    class Plugin:
+        @hookimpl
+        def he_method1(self, arg): ...
+
+    for bad in (["a"], ("",), (1,), ("a", "")):
+        with pytest.raises(ValueError, match="historic_audiences"):
+            pm.register(Plugin(), historic_audiences=bad)  # type: ignore[arg-type]
+    # Nothing was registered.
+    assert pm.get_plugins() == set()
+
+
+def test_scoped_history_audiences_rejected_on_plain_historic(
+    pm: PluginManager,
+) -> None:
+    class Hooks:
+        @hookspec(historic=True)
+        def he_method1(self, arg): ...
+
+    pm.add_hookspecs(Hooks)
+
+    class Plugin:
+        @hookimpl
+        def he_method1(self, arg): ...
+
+    plugin = Plugin()
+    with pytest.raises(ValueError, match="not a scoped historic hook"):
+        pm.register(plugin, historic_audiences=("a",))
+    assert not pm.is_registered(plugin)
+    assert pm.get_plugins() == set()
+
+
+def test_scoped_history_call_requires_audience(pm: PluginManager) -> None:
+    class Hooks:
+        @hookspec(historic=True, scoped_history=True)
+        def he_method1(self, arg): ...
+
+    pm.add_hookspecs(Hooks)
+
+    with pytest.raises(ValueError, match="requires a non-empty 'audience'"):
+        pm.hook.he_method1.call_historic(kwargs=dict(arg=1))
+    with pytest.raises(ValueError, match="requires a non-empty 'audience'"):
+        pm.hook.he_method1.call_historic(kwargs=dict(arg=1), audience="")
+    # Invalid calls are not memorized.
+    assert pm.hook.he_method1._scoped_call_history == []
+
+
+def test_plain_historic_rejects_audience(pm: PluginManager) -> None:
+    class Hooks:
+        @hookspec(historic=True)
+        def he_method1(self, arg): ...
+
+    pm.add_hookspecs(Hooks)
+
+    with pytest.raises(ValueError, match="is not a scoped historic hook"):
+        pm.hook.he_method1.call_historic(kwargs=dict(arg=1), audience="a")
+    assert pm.hook.he_method1._call_history == []
+
+
+def test_scoped_history_delivery_and_replay(pm: PluginManager) -> None:
+    class Hooks:
+        @hookspec(historic=True, scoped_history=True)
+        def he_method1(self, arg): ...
+
+    pm.add_hookspecs(Hooks)
+
+    out = []
+
+    class Plugin:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        @hookimpl
+        def he_method1(self, arg):
+            out.append((self.tag, arg))
+
+    live_a = Plugin("live-a")
+    live_b = Plugin("live-b")
+    pm.register(live_a, historic_audiences=("a",))
+    pm.register(live_b, historic_audiences=("b",))
+
+    # Only the matching audience gets the live call.
+    pm.hook.he_method1.call_historic(kwargs=dict(arg=1), audience="a")
+    assert out == [("live-a", 1)]
+
+    # Late subscribers: matching audience receives the replay, others don't.
+    late_a = Plugin("late-a")
+    pm.register(late_a, historic_audiences=("a",))
+    assert out == [("live-a", 1), ("late-a", 1)]
+
+    late_b = Plugin("late-b")
+    pm.register(late_b, historic_audiences=("b",))
+    assert out == [("live-a", 1), ("late-a", 1)]
+
+    # A plugin may subscribe to several audiences.
+    multi = Plugin("multi")
+    pm.register(multi, historic_audiences=("a", "b"))
+    assert out == [("live-a", 1), ("late-a", 1), ("multi", 1)]
+
+    pm.hook.he_method1.call_historic(kwargs=dict(arg=2), audience="b")
+    received_b = {tag for tag, arg in out if arg == 2}
+    assert received_b == {"live-b", "late-b", "multi"}
+    assert all(arg != 2 for tag, arg in out if tag in ("live-a", "late-a"))
+
+
+def test_scoped_history_replay_in_publication_order_once(pm: PluginManager) -> None:
+    class Hooks:
+        @hookspec(historic=True, scoped_history=True)
+        def he_method1(self, arg): ...
+
+    pm.add_hookspecs(Hooks)
+
+    for i in range(5):
+        pm.hook.he_method1.call_historic(kwargs=dict(arg=i), audience="a")
+    # A call to another audience must not be delivered to the new plugin.
+    pm.hook.he_method1.call_historic(kwargs=dict(arg=99), audience="other")
+
+    out = []
+
+    class Plugin:
+        @hookimpl
+        def he_method1(self, arg):
+            out.append(arg)
+
+    pm.register(Plugin(), historic_audiences=("a",))
+    assert out == [0, 1, 2, 3, 4]
+
+    # Registering another implementation does not redeliver to the first one.
+    out.clear()
+    pm.register(Plugin(), historic_audiences=("a",))
+    assert out == [0, 1, 2, 3, 4]
+
+
+def test_scoped_history_new_calls_during_registration_are_caught_up(
+    pm: PluginManager,
+) -> None:
+    """Calls published while a registration is replaying history are either
+    replayed to the new implementation or reach it live, exactly once."""
+    class Hooks:
+        @hookspec(historic=True, scoped_history=True)
+        def he_method1(self, arg): ...
+
+    pm.add_hookspecs(Hooks)
+    pm.hook.he_method1.call_historic(kwargs=dict(arg=1), audience="a")
+
+    out = []
+    release = threading.Event()
+    entered = threading.Event()
+
+    class SlowPlugin:
+        @hookimpl
+        def he_method1(self, arg):
+            if arg == 1:
+                entered.set()
+                release.wait(timeout=5)
+            out.append(arg)
+
+    t = threading.Thread(
+        target=pm.register,
+        args=(SlowPlugin(),),
+        kwargs={"historic_audiences": ("a",)},
+    )
+    t.start()
+    assert entered.wait(timeout=5)
+
+    # Published while the replay is still in progress.
+    pm.hook.he_method1.call_historic(kwargs=dict(arg=2), audience="a")
+    release.set()
+    t.join(timeout=5)
+    assert not t.is_alive()
+    assert sorted(out) == [1, 2], out
+
+
+def test_scoped_history_remembers_subset_exclusions(pm: PluginManager) -> None:
+    class Hooks:
+        @hookspec(historic=True, scoped_history=True)
+        def he_method1(self, arg): ...
+
+    pm.add_hookspecs(Hooks)
+
+    out = []
+
+    class Plugin:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        @hookimpl
+        def he_method1(self, arg):
+            out.append((self.tag, arg))
+
+    excluded = Plugin("excluded")
+    kept = Plugin("kept")
+    pm.register(excluded, historic_audiences=("a",))
+    pm.register(kept, historic_audiences=("a",))
+
+    shc = pm.subset_hook_caller("he_method1", remove_plugins=[excluded])
+    shc.call_historic(kwargs=dict(arg=1), audience="a")
+    assert out == [("kept", 1)]
+
+    # Re-registering the very same object, even under another name, does not
+    # give it access to the call it was excluded from.
+    pm.unregister(excluded)
+    pm.register(excluded, name="renamed", historic_audiences=("a",))
+    assert out == [("kept", 1)]
+
+    # A different object still receives the matching replay.
+    fresh = Plugin("fresh")
+    pm.register(fresh, historic_audiences=("a",))
+    assert out == [("kept", 1), ("fresh", 1)]
+
+    # A later, unfiltered publication reaches the renamed object too.
+    pm.hook.he_method1.call_historic(kwargs=dict(arg=2), audience="a")
+    assert {tag for tag, arg in out if arg == 2} == {
+        "kept",
+        "excluded",
+        "fresh",
+    }
+
+
+def test_scoped_history_result_callback_only_non_none(pm: PluginManager) -> None:
+    class Hooks:
+        @hookspec(historic=True, scoped_history=True)
+        def he_method1(self, arg): ...
+
+    pm.add_hookspecs(Hooks)
+
+    class Returning:
+        @hookimpl
+        def he_method1(self, arg):
+            return arg * 10
+
+    class Silent:
+        @hookimpl
+        def he_method1(self, arg):
+            return None
+
+    pm.register(Returning(), name="ret-live", historic_audiences=("a",))
+    pm.register(Silent(), name="silent-live", historic_audiences=("a",))
+
+    results: list[Any] = []
+    pm.hook.he_method1.call_historic(
+        result_callback=results.append, kwargs=dict(arg=1), audience="a"
+    )
+    assert results == [10]
+
+    pm.register(Returning(), name="ret-late", historic_audiences=("a",))
+    assert results == [10, 10]
+
+    # A non-subscriber is never called, so the callback gets nothing for it.
+    pm.register(Returning(), name="ret-other", historic_audiences=("b",))
+    assert results == [10, 10]
+
+
+def test_scoped_history_failed_replay_undoes_registration(pm: PluginManager) -> None:
+    class Hooks:
+        @hookspec(historic=True, scoped_history=True)
+        def he_method1(self, arg): ...
+
+    pm.add_hookspecs(Hooks)
+    pm.hook.he_method1.call_historic(kwargs=dict(arg=1), audience="a")
+
+    class Boom:
+        @hookimpl
+        def he_method1(self, arg):
+            raise RuntimeError("boom")
+
+    before = pm.get_plugins()
+    plugin = Boom()
+    with pytest.raises(RuntimeError, match="boom"):
+        pm.register(plugin, historic_audiences=("a",))
+
+    # The whole registration is undone: plugin, name and hookimpl.
+    assert pm.get_plugins() == before
+    assert not pm.is_registered(plugin)
+    assert pm.hook.he_method1.get_hookimpls() == []
+    # History and already executed callbacks are left untouched.
+    history = pm.hook.he_method1._scoped_call_history
+    assert history is not None
+    assert len(history) == 1
+
+
+def test_scoped_history_registration_invisible_until_replay_done(
+    pm: PluginManager,
+) -> None:
+    """While history is replayed, the registering plugin is not yet visible
+    to other hooks or to concurrent live deliveries."""
+    class Hooks:
+        @hookspec(historic=True, scoped_history=True)
+        def he_method1(self, arg): ...
+
+    pm.add_hookspecs(Hooks)
+    pm.hook.he_method1.call_historic(kwargs=dict(arg=1), audience="a")
+
+    seen_during_replay = []
+    release = threading.Event()
+    entered = threading.Event()
+
+    class ReplayingPlugin:
+        @hookimpl
+        def he_method1(self, arg):
+            entered.set()
+            release.wait(timeout=5)
+            seen_during_replay.append(pm.get_plugins())
+
+    replaying = ReplayingPlugin()
+    t = threading.Thread(
+        target=pm.register,
+        args=(replaying,),
+        kwargs={"historic_audiences": ("a",)},
+    )
+    t.start()
+    assert entered.wait(timeout=5)
+    # The plugin cannot be looked up while its replay is still running.
+    assert pm.get_plugins() == set()
+    assert pm.get_hookcallers(replaying) is None
+    release.set()
+    t.join(timeout=5)
+    assert not t.is_alive()
+    assert len(pm.get_plugins()) == 1
+
+
+def test_scoped_history_stuck_replay_does_not_block_publishing(
+    pm: PluginManager,
+) -> None:
+    class Hooks:
+        @hookspec(historic=True, scoped_history=True)
+        def he_method1(self, arg): ...
+
+    pm.add_hookspecs(Hooks)
+    pm.hook.he_method1.call_historic(kwargs=dict(arg=1), audience="a")
+
+    release = threading.Event()
+    entered = threading.Event()
+
+    class Slow:
+        @hookimpl
+        def he_method1(self, arg):
+            entered.set()
+            release.wait(timeout=5)
+
+    t = threading.Thread(
+        target=pm.register, args=(Slow(),), kwargs={"historic_audiences": ("a",)}
+    )
+    t.start()
+    assert entered.wait(timeout=5)
+
+    published = threading.Event()
+
+    def publish():
+        pm.hook.he_method1.call_historic(kwargs=dict(arg=2), audience="a")
+        published.set()
+
+    pt = threading.Thread(target=publish)
+    pt.start()
+    assert published.wait(timeout=5)
+    release.set()
+    t.join(timeout=5)
+    pt.join(timeout=5)
+
+
+def test_scoped_history_concurrent_register_publish_exactly_once(
+    pm: PluginManager,
+) -> None:
+    """A publication racing with a registration is delivered live or replayed,
+    but never twice to the same implementation.
+
+    A blocking replay holds the registering implementation back while another
+    thread publishes in the window between the last replay and the moment the
+    implementation becomes visible for live calls.
+    """
+    class Hooks:
+        @hookspec(historic=True, scoped_history=True)
+        def he_method1(self, arg): ...
+
+    pm.add_hookspecs(Hooks)
+    # One event so the registration has history to replay.
+    pm.hook.he_method1.call_historic(kwargs=dict(arg=0), audience="a")
+
+    release = threading.Event()
+    replay_started = threading.Event()
+    can_publish = threading.Event()
+    publish_done = threading.Event()
+
+    received: list[int] = []
+
+    class RacingPlugin:
+        @hookimpl
+        def he_method1(self, arg):
+            received.append(arg)
+            if arg == 0:
+                replay_started.set()
+                # Hold the replay open so the publisher can fire while this
+                # implementation is still invisible to live calls.
+                can_publish.set()
+                release.wait(timeout=5)
+
+    plugin = RacingPlugin()
+    t = threading.Thread(
+        target=pm.register, args=(plugin,), kwargs={"historic_audiences": ("a",)}
+    )
+    t.start()
+    assert replay_started.wait(timeout=5)
+    assert can_publish.wait(timeout=5)
+
+    def publish():
+        # This call lands after the replay snapshot but before the impl is
+        # appended: the publisher's own snapshot must therefore not contain
+        # the impl, yet the registration must still deliver it exactly once.
+        pm.hook.he_method1.call_historic(kwargs=dict(arg=1), audience="a")
+        publish_done.set()
+
+    pt = threading.Thread(target=publish)
+    pt.start()
+    assert publish_done.wait(timeout=5)
+    release.set()
+    t.join(timeout=5)
+    pt.join(timeout=5)
+
+    history = pm.hook.he_method1._scoped_call_history
+    assert history is not None
+    assert len(history) == 2
+    # The racing event did not reach the impl live (it was still replaying),
+    # so it had to be caught by the second replay pass: each event once.
+    assert history[1].delivered_tokens == frozenset()
+    assert sorted(received) == [0, 1]
+    assert pm.is_registered(plugin)
+
+
+def test_scoped_history_replay_can_publish_again_same_thread(
+    pm: PluginManager,
+) -> None:
+    class Hooks:
+        @hookspec(historic=True, scoped_history=True)
+        def he_method1(self, arg): ...
+
+    pm.add_hookspecs(Hooks)
+    pm.hook.he_method1.call_historic(kwargs=dict(arg=1), audience="a")
+
+    out = []
+
+    class Nested:
+        @hookimpl
+        def he_method1(self, arg):
+            out.append(arg)
+            if arg == 1:
+                # Re-entrant publishing from the replay callback itself.
+                pm.hook.he_method1.call_historic(
+                    kwargs=dict(arg=2), audience="a"
+                )
+
+    pm.register(Nested(), historic_audiences=("a",))
+    assert sorted(out) == [1, 2]
+
+
+def test_scoped_history_monitoring_sees_only_actual_deliveries(
+    pm: PluginManager,
+) -> None:
+    class Hooks:
+        @hookspec(historic=True, scoped_history=True)
+        def he_method1(self, arg): ...
+
+    pm.add_hookspecs(Hooks)
+
+    class Plugin:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        @hookimpl
+        def he_method1(self, arg):
+            return self.tag
+
+    pa = Plugin("a")
+    pb = Plugin("b")
+    pm.register(pa, historic_audiences=("a",))
+    pm.register(pb, historic_audiences=("b",))
+
+    seen = []
+
+    def before(hook_name, hook_impls, kwargs):
+        seen.append([impl.plugin for impl in hook_impls])
+
+    def after(outcome, hook_name, hook_impls, kwargs):
+        pass
+
+    undo = pm.add_hookcall_monitoring(before, after)
+    try:
+        pm.hook.he_method1.call_historic(kwargs=dict(arg=1), audience="a")
+        assert seen == [[pa]]
+        pm.hook.he_method1.call_historic(kwargs=dict(arg=1), audience="b")
+        assert seen == [[pa], [pb]]
+
+        late = Plugin("late-a")
+        pm.register(late, historic_audiences=("a",))
+        assert seen[-1] == [late]
+    finally:
+        undo()
+
+
+def test_scoped_history_unregister_and_reregister_is_new_registration(
+    pm: PluginManager,
+) -> None:
+    """Unregistering and registering again replays the still-matching history
+    to the new registration, but exclusions stay tied to the object."""
+    class Hooks:
+        @hookspec(historic=True, scoped_history=True)
+        def he_method1(self, arg): ...
+
+    pm.add_hookspecs(Hooks)
+    pm.hook.he_method1.call_historic(kwargs=dict(arg=1), audience="a")
+
+    out = []
+
+    class Plugin:
+        @hookimpl
+        def he_method1(self, arg):
+            out.append(arg)
+
+    plugin = Plugin()
+    pm.register(plugin, historic_audiences=("a",))
+    assert out == [1]
+
+    pm.unregister(plugin)
+    pm.register(plugin, historic_audiences=("a",))
+    assert out == [1, 1]
+
+
+def test_scoped_history_plugin_without_audiences_never_called(
+    pm: PluginManager,
+) -> None:
+    """A registration without historic_audiences gets no scoped deliveries."""
+    class Hooks:
+        @hookspec(historic=True, scoped_history=True)
+        def he_method1(self, arg): ...
+
+    pm.add_hookspecs(Hooks)
+    pm.hook.he_method1.call_historic(kwargs=dict(arg=1), audience="a")
+
+    out = []
+
+    class Plugin:
+        @hookimpl
+        def he_method1(self, arg):
+            out.append(arg)
+
+    pm.register(Plugin())
+    assert out == []
+    pm.hook.he_method1.call_historic(kwargs=dict(arg=2), audience="a")
+    assert out == []
+
+
+def test_scoped_history_multiple_impls_one_failure_rolls_back(
+    pm: PluginManager,
+) -> None:
+    """A failing replay for any hook of a plugin undoes the whole plugin."""
+    class Hooks:
+        @hookspec(historic=True, scoped_history=True)
+        def he_method1(self, arg): ...
+
+        @hookspec(historic=True, scoped_history=True)
+        def he_method2(self, arg): ...
+
+    pm.add_hookspecs(Hooks)
+    pm.hook.he_method1.call_historic(kwargs=dict(arg=1), audience="a")
+    pm.hook.he_method2.call_historic(kwargs=dict(arg=1), audience="a")
+
+    class Good:
+        @hookimpl
+        def he_method1(self, arg):
+            return arg
+
+    class Both:
+        @hookimpl
+        def he_method1(self, arg):
+            return arg
+
+        @hookimpl
+        def he_method2(self, arg):
+            raise RuntimeError("boom method2")
+
+    before = set(pm.get_plugins())
+    pm.register(Good(), name="good", historic_audiences=("a",))
+    plugin = Both()
+    with pytest.raises(RuntimeError, match="boom method2"):
+        pm.register(plugin, historic_audiences=("a",))
+
+    assert pm.get_plugins() == before | {pm.get_plugin("good")}
+    assert plugin not in pm.get_plugins()
+    # Neither hook keeps an implementation from the failed registration.
+    assert all(
+        impl.plugin is not plugin
+        for hook_name in ("he_method1", "he_method2")
+        for impl in getattr(pm.hook, hook_name).get_hookimpls()
+    )
+    # Both histories are preserved.
+    history1 = pm.hook.he_method1._scoped_call_history
+    history2 = pm.hook.he_method2._scoped_call_history
+    assert history1 is not None and history2 is not None
+    assert len(history1) == 1
+    assert len(history2) == 1
+
+
+def test_unscoped_historic_keeps_original_behaviour(pm: PluginManager) -> None:
+    """Historic hooks without scoped_history are unaffected by the feature."""
+    class Hooks:
+        @hookspec(historic=True)
+        def he_method1(self, arg): ...
+
+    pm.add_hookspecs(Hooks)
+    assert not pm.hook.he_method1.is_scoped_history()
+
+    pm.hook.he_method1.call_historic(kwargs=dict(arg=1))
+    out = []
+
+    class Plugin:
+        @hookimpl
+        def he_method1(self, arg):
+            out.append(arg)
+
+    # Registering without audiences works exactly as before.
+    pm.register(Plugin())
+    assert out == [1]
+
+
+@pytest.mark.parametrize("result_callback", [True, False])
+def test_scoped_history_with_result_memorized(
+    pm: PluginManager, result_callback: bool
+) -> None:
+    out: list[Any] = []
+    callback = out.append if result_callback else None
+
+    class Hooks:
+        @hookspec(historic=True, scoped_history=True)
+        def he_method1(self, arg): ...
+
+    pm.add_hookspecs(Hooks)
+
+    class Plugin1:
+        @hookimpl
+        def he_method1(self, arg):
+            return arg * 10
+
+    pm.register(Plugin1(), historic_audiences=("a",))
+    pm.hook.he_method1.call_historic(
+        result_callback=callback, kwargs=dict(arg=1), audience="a"
+    )
+
+    class Plugin2:
+        @hookimpl
+        def he_method1(self, arg):
+            return arg * 10
+
+    pm.register(Plugin2(), historic_audiences=("a",))
+    if result_callback:
+        assert out == [10, 10]
+    else:
+        assert out == []
 
 
 @pytest.mark.parametrize("result_callback", [True, False])

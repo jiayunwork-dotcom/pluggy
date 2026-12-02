@@ -645,6 +645,56 @@ dynamically loaded plugins.
 
 For more info see :ref:`call_historic`.
 
+.. _scoped_history:
+
+Scoped historic hooks
+~~~~~~~~~~~~~~~~~~~~~
+By default a historic event is delivered to every plugin registered at call
+time and replayed to every plugin registered afterwards. Sometimes an event
+is only meant for a particular group of plugins, however. Mark the hook with
+``scoped_history=True`` (which requires ``historic=True``) to attach an
+*audience* name to each historic call:
+
+.. code-block:: python
+
+    @hookspec(historic=True, scoped_history=True)
+    def myhook(config, args):
+        pass
+
+A scoped historic hook can only be called with a non-empty ``audience``
+string, and plugins declare the audiences they subscribe to when they
+register:
+
+.. code-block:: python
+
+    # The event goes only to plugins subscribed to the "cli" audience.
+    pm.hook.myhook.call_historic(
+        kwargs={"config": config, "args": sys.argv}, audience="cli"
+    )
+
+    # This plugin receives "cli" events, live and through history replay.
+    pm.register(myplugin, historic_audiences=("cli",))
+
+Audience names are matched exactly. A plugin may subscribe to several
+audiences, and a plugin registered without ``historic_audiences`` never
+receives scoped events. Invalid configurations (``scoped_history`` without
+``historic``, an audience that is not a non-empty string, an audience passed
+to a regular historic hook, or ``historic_audiences`` that is not a tuple of
+non-empty strings) raise :exc:`ValueError` before any event is recorded or
+plugin called.
+
+When a scoped historic call is made through a caller obtained from
+:py:meth:`~pluggy.PluginManager.subset_hook_caller`, the excluded plugin
+objects are remembered together with the event. They do not receive the call
+live, and unregistering and registering them again does not grant them access
+to the event they were excluded from.
+
+Like ordinary historic hooks, scoped ones replay their history when a
+matching plugin is registered; each matching implementation receives each
+applicable event exactly once, in publication order.
+
+For more info see :ref:`call_historic`.
+
 
 .. _warn_on_impl:
 
@@ -948,6 +998,18 @@ is registered.
     *historic* calls are incompatible with :ref:`firstresult` marked
     hooks since only the first registered plugin's hook(s) would
     ever be called.
+
+For :ref:`scoped historic <scoped_history>` hooks, ``call_historic()``
+instead requires an ``audience`` keyword argument and only plugins registered
+with a matching ``historic_audiences`` entry receive the call:
+
+.. code-block:: python
+
+    # only plugins that registered with historic_audiences=("cli",)
+    # receive this event, live and via replay on later registration
+    pm.hook.myhook.call_historic(
+        kwargs={"config": config, "args": sys.argv}, audience="cli"
+    )
 
 .. _call_extra:
 

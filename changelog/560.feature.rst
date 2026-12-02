@@ -1,0 +1,8 @@
+Historic hooks can now be scoped to named audiences via the new
+``scoped_history`` hookspec option. ``PluginManager.register()`` accepts a
+``historic_audiences`` tuple and ``HookCaller.call_historic()`` accepts a
+keyword-only ``audience`` argument: historic calls are then delivered live
+and replayed only to implementations whose plugin subscribed to the matching
+audience, while plugins excluded from a particular call through
+``subset_hook_caller()`` stay excluded from that call's history, even if they
+are unregistered and registered again.

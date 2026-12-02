@@ -119,12 +119,26 @@ class PluginManager:
         # enable_tracing will set its own wrapping function at self._inner_hookexec
         return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
 
-    def register(self, plugin: _Plugin, name: str | None = None) -> str | None:
+    def register(
+        self,
+        plugin: _Plugin,
+        name: str | None = None,
+        *,
+        historic_audiences: tuple[str, ...] = (),
+    ) -> str | None:
         """Register a plugin and return its name.
 
         :param name:
             The name under which to register the plugin. If not specified, a
             name is generated using :func:`get_canonical_name`.
+
+        :param historic_audiences:
+            A tuple of non-empty strings naming the scoped-history audiences
+            this plugin subscribes to. Historic calls published to one of
+            these audiences are delivered to the plugin's implementations
+            live and, if the plugin is registered later, replayed. It is an
+            error to pass audiences for a hook which is not a scoped historic
+            hook, or to provide anything but a tuple of non-empty strings.
 
         :returns:
             The plugin name. If the name is blocked from registering, returns
@@ -132,6 +146,7 @@ class PluginManager:
 
         If the plugin is already registered, raises a :exc:`ValueError`.
         """
+        self._validate_historic_audiences(historic_audiences)
         plugin_name = name or self.get_canonical_name(plugin)
 
         if plugin_name in self._name2plugin:
@@ -148,27 +163,91 @@ class PluginManager:
                 f"{plugin_name}={plugin}\n{self._name2plugin}"
             )
 
-        # XXX if an error happens we should make sure no state has been
-        # changed at point of return
-        self._name2plugin[plugin_name] = plugin
-
-        # register matching hook implementations of the plugin
-        for name in dir(plugin):
-            hookimpl_opts = self.parse_hookimpl_opts(plugin, name)
+        # Discover and validate every hook implementation before mutating any
+        # state, so that a failing registration never partially takes effect.
+        # Newly created hook callers are not attached to the hook relay until
+        # the whole registration succeeds.
+        pending: list[tuple[HookCaller, HookImpl, bool]] = []
+        created_callers: list[tuple[str, HookCaller]] = []
+        for attr in dir(plugin):
+            hookimpl_opts = self.parse_hookimpl_opts(plugin, attr)
             if hookimpl_opts is not None:
                 normalize_hookimpl_opts(hookimpl_opts)
-                method: _HookImplFunction[object] = getattr(plugin, name)
-                hookimpl = HookImpl(plugin, plugin_name, method, hookimpl_opts)
-                name = hookimpl_opts.get("specname") or name
-                hook: HookCaller | None = getattr(self.hook, name, None)
+                method: _HookImplFunction[object] = getattr(plugin, attr)
+                hookimpl = HookImpl(
+                    plugin,
+                    plugin_name,
+                    method,
+                    hookimpl_opts,
+                    historic_audiences=historic_audiences,
+                )
+                hook_name = hookimpl_opts.get("specname") or attr
+                hook: HookCaller | None = getattr(self.hook, hook_name, None)
                 if hook is None:
-                    hook = HookCaller(name, self._hookexec)
-                    setattr(self.hook, name, hook)
-                elif hook.has_spec():
-                    self._verify_hook(hook, hookimpl)
-                    hook._maybe_apply_history(hookimpl)
-                hook._add_hookimpl(hookimpl)
+                    hook = HookCaller(hook_name, self._hookexec)
+                    created_callers.append((hook_name, hook))
+                    pending.append((hook, hookimpl, False))
+                else:
+                    if hook.has_spec():
+                        self._verify_hook(hook, hookimpl)
+                        if historic_audiences and not hook.is_scoped_history():
+                            raise ValueError(
+                                f"Plugin {plugin_name!r} registered with "
+                                f"historic_audiences={historic_audiences!r} "
+                                f"but hook {hook_name!r} is not a scoped "
+                                "historic hook"
+                            )
+                    # Only existing callers get history applied and the impl
+                    # added directly; brand-new callers are committed below
+                    # together with the plugin's registry entry.
+                    pending.append((hook, hookimpl, True))
+        try:
+            for hook, hookimpl, existing in pending:
+                if not existing:
+                    continue
+                if hook.has_spec():
+                    if hook.is_scoped_history():
+                        # Replays the matching history and only makes the
+                        # implementation visible once the replay has finished.
+                        hook._apply_scoped_history(hookimpl)
+                    else:
+                        hook._maybe_apply_history(hookimpl)
+                        hook._add_hookimpl(hookimpl)
+                else:
+                    hook._add_hookimpl(hookimpl)
+            for hook_name, hook in created_callers:
+                setattr(self.hook, hook_name, hook)
+            for hook, hookimpl, existing in pending:
+                if not existing:
+                    hook._add_hookimpl(hookimpl)
+        except BaseException:
+            # Roll back whatever was already committed: the whole registration
+            # must behave as if it never happened. History entries and effects
+            # of already executed callbacks are intentionally preserved.
+            for hook, hookimpl, existing in pending:
+                if existing and hookimpl in hook.get_hookimpls():
+                    hook._remove_plugin(plugin)
+            for hook_name, hook in created_callers:
+                if getattr(self.hook, hook_name, None) is hook:
+                    delattr(self.hook, hook_name)
+            raise
+        # The plugin becomes discoverable only after every replay is done.
+        self._name2plugin[plugin_name] = plugin
         return plugin_name
+
+    @staticmethod
+    def _validate_historic_audiences(historic_audiences: tuple[str, ...]) -> None:
+        if not isinstance(historic_audiences, tuple):
+            raise ValueError(
+                "historic_audiences must be a tuple of non-empty strings, "
+                f"got {type(historic_audiences).__name__}"
+            )
+        for audience in historic_audiences:
+            if not isinstance(audience, str) or not audience:
+                raise ValueError(
+                    "historic_audiences must be a tuple of non-empty strings, "
+                    f"got {historic_audiences!r}"
+                )
 
     def parse_hookimpl_opts(self, plugin: _Plugin, name: str) -> HookimplOpts | None:
         """Try to obtain a hook implementation from an item with the given name
