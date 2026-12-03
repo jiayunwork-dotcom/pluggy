@@ -426,6 +426,7 @@ class HookCaller:
         "_call_history",
         "_scoped_call_history",
         "_history_lock",
+        "_state_version",
     )
 
     def __init__(
@@ -449,9 +450,14 @@ class HookCaller:
         self._hookimpls: Final[list[HookImpl]] = []
         self._call_history: _CallHistory | None = None
         self._scoped_call_history: _ScopedCallHistory | None = None
-        # Serializes history bookkeeping against concurrent registrations and
-        # historic calls. The actual hook execution happens outside the lock.
+        # Serializes every state transition of this caller (specification,
+        # implementation list, history bookkeeping) against concurrent
+        # registrations, calls and hook specification installs. The actual
+        # hook execution happens outside the lock.
         self._history_lock: Final = Lock()
+        # Stamp of the caller's state, bumped under ``_history_lock`` on
+        # every change of the specification or the implementation list.
+        self._state_version: int = 0
         # TODO: Document, or make private.
         self.spec: HookSpec | None = None
         if specmodule_or_class is not None:
@@ -473,12 +479,32 @@ class HookCaller:
                 f"Hook {self.spec.name!r} is already registered "
                 f"within namespace {self.spec.namespace}"
             )
-        self.spec = HookSpec(specmodule_or_class, self.name, spec_opts)
+        # Build the spec outside the lock: constructing it reads the
+        # namespace, which may run user code.
+        spec = HookSpec(specmodule_or_class, self.name, spec_opts)
+        with self._history_lock:
+            if self.spec is not None:
+                raise ValueError(
+                    f"Hook {self.spec.name!r} is already registered "
+                    f"within namespace {self.spec.namespace}"
+                )
+            self._set_specification_locked(spec)
+
+    def _set_specification_locked(self, spec: HookSpec) -> None:
+        """Install ``spec`` as this caller's specification.
+
+        The caller's ``_history_lock`` must be held, or the caller must not
+        have been published to the hook relay yet.
+        """
+        assert self.spec is None
+        self.spec = spec
+        spec_opts = spec.opts
         if spec_opts.get("historic"):
             if spec_opts.get("scoped_history"):
                 self._scoped_call_history = []
             else:
                 self._call_history = []
+        self._state_version += 1
 
     def is_historic(self) -> bool:
         """Whether this caller is :ref:`historic <historic>`."""
@@ -501,18 +527,35 @@ class HookCaller:
         return frozenset()
 
     def _remove_plugin(self, plugin: _Plugin) -> None:
-        for i, method in enumerate(self._hookimpls):
-            if method.plugin == plugin:
-                del self._hookimpls[i]
-                return
-        raise ValueError(f"plugin {plugin!r} not found")
+        with self._history_lock:
+            for i, method in enumerate(self._hookimpls):
+                if method.plugin == plugin:
+                    del self._hookimpls[i]
+                    self._state_version += 1
+                    return
+            raise ValueError(f"plugin {plugin!r} not found")
 
     def get_hookimpls(self) -> list[HookImpl]:
         """Get all registered hook implementations for this hook."""
         return self._hookimpls.copy()
 
+    def _snapshot_state(self) -> tuple[HookSpec | None, list[HookImpl]]:
+        """Atomically snapshot the specification and the implementations.
+
+        The returned pair always comes from the same state of the caller,
+        even if a registration, an unregistration or a hook specification
+        install commits concurrently with the call being prepared.
+        """
+        with self._history_lock:
+            return self.spec, self._hookimpls.copy()
+
     def _add_hookimpl(self, hookimpl: HookImpl) -> None:
         """Add an implementation to the callback chain."""
+        with self._history_lock:
+            self._add_hookimpl_locked(hookimpl)
+
+    def _add_hookimpl_locked(self, hookimpl: HookImpl) -> None:
+        """Add an implementation with ``_history_lock`` already held."""
         for i, method in enumerate(self._hookimpls):
             if method.hookwrapper or method.wrapper:
                 splitpoint = i
@@ -534,19 +577,22 @@ class HookCaller:
             while i >= start and self._hookimpls[i].tryfirst:
                 i -= 1
             self._hookimpls.insert(i + 1, hookimpl)
+        self._state_version += 1
 
     def __repr__(self) -> str:
         return f"<HookCaller {self.name!r}>"
 
-    def _verify_all_args_are_provided(self, kwargs: Mapping[str, object]) -> None:
+    def _verify_all_args_are_provided(
+        self, kwargs: Mapping[str, object], spec: HookSpec | None
+    ) -> None:
         # This is written to avoid expensive operations when not needed.
-        if self.spec:
-            for argname in self.spec.argnames:
+        if spec:
+            for argname in spec.argnames:
                 if argname not in kwargs:
                     notincall = ", ".join(
                         repr(argname)
-                        for argname in self.spec.argnames
-                        # Avoid self.spec.argnames - kwargs.keys()
+                        for argname in spec.argnames
+                        # Avoid spec.argnames - kwargs.keys()
                         # it doesn't preserve order.
                         if argname not in kwargs.keys()
                     )
@@ -566,13 +612,18 @@ class HookCaller:
         Returns the result(s) of calling all registered plugins, see
         :ref:`calling`.
         """
-        assert not self.is_historic(), (
+        # Snapshot the specification and the implementations together so the
+        # whole call uses a single state of the caller, even if a
+        # registration or a specification install commits concurrently.
+        # The implementations are copied because plugins may register other
+        # plugins during iteration (#438).
+        spec, hookimpls = self._snapshot_state()
+        assert not (spec is not None and spec.opts.get("historic", False)), (
             "Cannot directly call a historic hook - use call_historic instead."
         )
-        self._verify_all_args_are_provided(kwargs)
-        firstresult = self.spec.opts.get("firstresult", False) if self.spec else False
-        # Copy because plugins may register other plugins during iteration (#438).
-        return self._hookexec(self.name, self._hookimpls.copy(), kwargs, firstresult)
+        self._verify_all_args_are_provided(kwargs, spec)
+        firstresult = spec.opts.get("firstresult", False) if spec else False
+        return self._hookexec(self.name, hookimpls, kwargs, firstresult)
 
     def call_historic(
         self,
@@ -612,7 +663,7 @@ class HookCaller:
                 f"{self.name!r} is not a scoped historic hook"
             )
         kwargs = kwargs or {}
-        self._verify_all_args_are_provided(kwargs)
+        self._verify_all_args_are_provided(kwargs, self.spec)
         with self._history_lock:
             if scoped:
                 assert self._scoped_call_history is not None
@@ -656,10 +707,11 @@ class HookCaller:
         """Call the hook with some additional temporarily participating
         methods using the specified ``kwargs`` as call parameters, see
         :ref:`call_extra`."""
-        assert not self.is_historic(), (
+        spec, hookimpls = self._snapshot_state()
+        assert not (spec is not None and spec.opts.get("historic", False)), (
             "Cannot directly call a historic hook - use call_historic instead."
         )
-        self._verify_all_args_are_provided(kwargs)
+        self._verify_all_args_are_provided(kwargs, spec)
         opts: HookimplOpts = {
             "wrapper": False,
             "hookwrapper": False,
@@ -668,7 +720,6 @@ class HookCaller:
             "tryfirst": False,
             "specname": None,
         }
-        hookimpls = self._hookimpls.copy()
         for method in methods:
             hookimpl = HookImpl(None, "<temp>", method, opts)
             # Find last non-tryfirst nonwrapper method.
@@ -681,7 +732,7 @@ class HookCaller:
             ):
                 i -= 1
             hookimpls.insert(i + 1, hookimpl)
-        firstresult = self.spec.opts.get("firstresult", False) if self.spec else False
+        firstresult = spec.opts.get("firstresult", False) if spec else False
         return self._hookexec(self.name, hookimpls, kwargs, firstresult)
 
     def _maybe_apply_history(self, method: HookImpl) -> None:
@@ -744,6 +795,7 @@ class HookCaller:
                     # publication snapshots it and delivers live, and nothing
                     # can slip in between the stability check and the append.
                     self._hookimpls.append(method)
+                    self._state_version += 1
                     return
                 # New entries appeared during the replay. The ones just
                 # processed occupy history[:stable_length]; advance the cursor
@@ -792,6 +844,10 @@ class _SubsetHookCaller(HookCaller):
             for impl in self._orig._hookimpls
             if impl.plugin not in self._remove_plugins
         ]
+
+    @property
+    def _state_version(self) -> int:  # type: ignore[override]
+        return self._orig._state_version
 
     @property
     def spec(self) -> HookSpec | None:  # type: ignore[override]

@@ -547,6 +547,33 @@ A *hookspec* can also be added **after** some *hookimpls* have been
 registered however this is not normally recommended as it results in
 delayed hook validation.
 
+.. _atomic_specs:
+
+Atomic specification installs
+-----------------------------
+
+By default :py:meth:`~pluggy.PluginManager.add_hookspecs()` installs the
+specifications of a namespace one by one, so a failure (for example a
+*hookimpl* which does not match its *hookspec*) leaves the specifications
+processed earlier in effect, and a retry with a corrected namespace fails
+with a duplicate-name error. Passing ``atomic=True`` installs the whole
+namespace as one indivisible batch instead:
+
+.. code-block:: python
+
+    pm.add_hookspecs(mypluginspec, atomic=True)
+
+With ``atomic=True`` every specification is discovered and every already
+registered *hookimpl* is validated before anything is published. If the
+batch fails - because a hook already has a specification, or because a
+registered *hookimpl* does not validate - the manager is left exactly as
+it was: no new hook names appear, existing hook callers keep their state,
+and the same manager can be retried with a corrected namespace. Hook
+callers obtained before the install (including subset callers from
+:py:meth:`~pluggy.PluginManager.subset_hook_caller()`) keep working and
+transparently use the new specifications for subsequent calls.
+
+
 .. note::
     The term *hookspec* can sometimes refer to the plugin-namespace
     which defines ``hookspec`` decorated functions as in the case of

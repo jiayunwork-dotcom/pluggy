@@ -3,12 +3,15 @@ from __future__ import annotations
 from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
+import contextlib
 import inspect
+from threading import Lock
 import types
 from typing import Any
 from typing import Callable
 from typing import cast
 from typing import Final
+from typing import NamedTuple
 from typing import TYPE_CHECKING
 import warnings
 
@@ -22,6 +25,7 @@ from ._hooks import HookCaller
 from ._hooks import HookImpl
 from ._hooks import HookimplOpts
 from ._hooks import HookRelay
+from ._hooks import HookSpec
 from ._hooks import HookspecOpts
 from ._hooks import normalize_hookimpl_opts
 from ._result import Result
@@ -34,6 +38,24 @@ if TYPE_CHECKING:
 
 _BeforeTrace = Callable[[str, Sequence[HookImpl], Mapping[str, Any]], None]
 _AfterTrace = Callable[[Result[Any], str, Sequence[HookImpl], Mapping[str, Any]], None]
+
+
+class _AtomicSpecPlan(NamedTuple):
+    """One hook specification prepared for an atomic batch install."""
+
+    #: Name of the hook.
+    name: str
+    #: The specification to install.
+    candidate: HookSpec
+    #: The caller found for the name during validation, or None if the hook
+    #: was unknown. The commit phase re-checks that the relay still holds
+    #: exactly this entry.
+    caller: HookCaller | None
+    #: The pre-built caller to publish when ``caller`` is None.
+    new_caller: HookCaller | None
+    #: The state version ``caller`` had while its implementations were
+    #: validated. Unused when ``caller`` is None.
+    version: int
 
 
 def _warn_for_function(warning: Warning, function: Callable[..., object]) -> None:
@@ -106,6 +128,12 @@ class PluginManager:
         self.trace: Final[_tracing.TagTracerSub] = _tracing.TagTracer().get(
             "pluginmanage"
         )
+        # Serializes structural commits: publishing hook callers to the hook
+        # relay and committing hook specification installs. Never held while
+        # running user code (discovery, validation warnings, hook calls or
+        # history replays), so a stalled plugin cannot block unrelated
+        # registrations, calls or installs through it.
+        self._commit_lock: Final = Lock()
         self._inner_hookexec = _multicall
 
     def _hookexec(
@@ -167,8 +195,15 @@ class PluginManager:
         # state, so that a failing registration never partially takes effect.
         # Newly created hook callers are not attached to the hook relay until
         # the whole registration succeeds.
-        pending: list[tuple[HookCaller, HookImpl, bool]] = []
+        #
+        # Each pending entry is (hook, hookimpl, existing, had_spec): whether
+        # the caller already was on the relay, and whether it carried a
+        # specification when it was discovered. A specification can never be
+        # removed once installed, so a caller discovered with one is still in
+        # the validated state when the commit phase reaches it.
+        pending: list[tuple[HookCaller, HookImpl, bool, bool]] = []
         created_callers: list[tuple[str, HookCaller]] = []
+        created_by_name: dict[str, HookCaller] = {}
         for attr in dir(plugin):
             hookimpl_opts = self.parse_hookimpl_opts(plugin, attr)
             if hookimpl_opts is not None:
@@ -184,11 +219,17 @@ class PluginManager:
                 hook_name = hookimpl_opts.get("specname") or attr
                 hook: HookCaller | None = getattr(self.hook, hook_name, None)
                 if hook is None:
-                    hook = HookCaller(hook_name, self._hookexec)
-                    created_callers.append((hook_name, hook))
-                    pending.append((hook, hookimpl, False))
+                    # Reuse the caller created for a previous attribute of
+                    # this same registration; it has not been published yet.
+                    hook = created_by_name.get(hook_name)
+                    if hook is None:
+                        hook = HookCaller(hook_name, self._hookexec)
+                        created_by_name[hook_name] = hook
+                        created_callers.append((hook_name, hook))
+                    pending.append((hook, hookimpl, False, False))
                 else:
-                    if hook.has_spec():
+                    has_spec = hook.has_spec()
+                    if has_spec:
                         self._verify_hook(hook, hookimpl)
                         if historic_audiences and not hook.is_scoped_history():
                             raise ValueError(
@@ -200,12 +241,16 @@ class PluginManager:
                     # Only existing callers get history applied and the impl
                     # added directly; brand-new callers are committed below
                     # together with the plugin's registry entry.
-                    pending.append((hook, hookimpl, True))
+                    pending.append((hook, hookimpl, True, has_spec))
+        # The commit phase. ``added`` and ``attached`` journal the mutations
+        # so a failure can roll the whole registration back.
+        added: list[tuple[HookCaller, HookImpl]] = []
+        attached: list[tuple[str, HookCaller]] = []
         try:
-            for hook, hookimpl, existing in pending:
+            for hook, hookimpl, existing, had_spec in pending:
                 if not existing:
                     continue
-                if hook.has_spec():
+                if had_spec:
                     if hook.is_scoped_history():
                         # Replays the matching history and only makes the
                         # implementation visible once the replay has finished.
@@ -214,26 +259,86 @@ class PluginManager:
                         hook._maybe_apply_history(hookimpl)
                         hook._add_hookimpl(hookimpl)
                 else:
-                    hook._add_hookimpl(hookimpl)
-            for hook_name, hook in created_callers:
-                setattr(self.hook, hook_name, hook)
-            for hook, hookimpl, existing in pending:
+                    self._commit_hookimpl_without_spec(
+                        hook, hookimpl, historic_audiences
+                    )
+                added.append((hook, hookimpl))
+            # Add the implementations to newly created callers while they are
+            # still invisible, then publish them together with their
+            # implementations in one step.
+            for hook, hookimpl, existing, had_spec in pending:
                 if not existing:
                     hook._add_hookimpl(hookimpl)
+            redirect: dict[HookCaller, HookCaller] = {}
+            with self._commit_lock:
+                for hook_name, hook in created_callers:
+                    current = getattr(self.hook, hook_name, None)
+                    if current is None:
+                        setattr(self.hook, hook_name, hook)
+                        attached.append((hook_name, hook))
+                    elif current is not hook:
+                        redirect[hook] = current
+            for orphan, target in redirect.items():
+                for hook, hookimpl, existing, had_spec in pending:
+                    if hook is orphan:
+                        # Another registration or specification install
+                        # published a caller for this name first: the
+                        # implementations move to that caller, validated
+                        # against its specification if it has one.
+                        self._commit_hookimpl_without_spec(
+                            target, hookimpl, historic_audiences
+                        )
+                        added.append((target, hookimpl))
         except BaseException:
             # Roll back whatever was already committed: the whole registration
             # must behave as if it never happened. History entries and effects
             # of already executed callbacks are intentionally preserved.
-            for hook, hookimpl, existing in pending:
-                if existing and hookimpl in hook.get_hookimpls():
+            for hook, hookimpl in added:
+                if hookimpl in hook.get_hookimpls():
                     hook._remove_plugin(plugin)
-            for hook_name, hook in created_callers:
-                if getattr(self.hook, hook_name, None) is hook:
-                    delattr(self.hook, hook_name)
+            with self._commit_lock:
+                for hook_name, hook in attached:
+                    if getattr(self.hook, hook_name, None) is hook:
+                        delattr(self.hook, hook_name)
             raise
         # The plugin becomes discoverable only after every replay is done.
         self._name2plugin[plugin_name] = plugin
         return plugin_name
+
+    def _commit_hookimpl_without_spec(
+        self,
+        hook: HookCaller,
+        hookimpl: HookImpl,
+        historic_audiences: tuple[str, ...],
+    ) -> None:
+        """Commit a hookimpl to a caller which had no specification when it
+        was discovered during registration.
+
+        If a specification was installed concurrently, this registration is
+        ordered after that install: the implementation is validated against
+        the new specification and any history is replayed before it becomes
+        visible.
+        """
+        with hook._history_lock:
+            if hook.spec is None:
+                hook._add_hookimpl_locked(hookimpl)
+                return
+            spec = hook.spec
+        if historic_audiences and not spec.opts.get("scoped_history", False):
+            raise ValueError(
+                f"Plugin {hookimpl.plugin_name!r} registered with "
+                f"historic_audiences={historic_audiences!r} "
+                f"but hook {hook.name!r} is not a scoped historic hook"
+            )
+        self._verify_hookimpl(hook.name, spec, hookimpl)
+        if spec.opts.get("historic"):
+            if spec.opts.get("scoped_history"):
+                hook._apply_scoped_history(hookimpl)
+            else:
+                hook._maybe_apply_history(hookimpl)
+                hook._add_hookimpl(hookimpl)
+        else:
+            hook._add_hookimpl(hookimpl)
 
     @staticmethod
     def _validate_historic_audiences(historic_audiences: tuple[str, ...]) -> None:
@@ -325,12 +430,28 @@ class PluginManager:
             return True
         return False
 
-    def add_hookspecs(self, module_or_class: _Namespace) -> None:
+    def add_hookspecs(
+        self, module_or_class: _Namespace, *, atomic: bool = False
+    ) -> None:
         """Add new hook specifications defined in the given ``module_or_class``.
 
         Functions are recognized as hook specifications if they have been
         decorated with a matching :class:`HookspecMarker`.
+
+        :param atomic:
+            If ``True``, the specifications are installed as one indivisible
+            batch: every specification is discovered and every already
+            registered hook implementation is validated before anything is
+            published, and a failure (for example a hook which already has a
+            specification, or an implementation which does not match its
+            specification) leaves the manager exactly as it was, ready for a
+            retry with a corrected namespace. If ``False`` (the default),
+            the specifications are installed one by one and a failure may
+            leave the earlier ones in effect.
         """
+        if atomic:
+            self._add_hookspecs_atomic(module_or_class)
+            return
         names = []
         for name in dir(module_or_class):
             spec_opts = self.parse_hookspec_opts(module_or_class, name)
@@ -338,7 +459,8 @@ class PluginManager:
                 hc: HookCaller | None = getattr(self.hook, name, None)
                 if hc is None:
                     hc = HookCaller(name, self._hookexec, module_or_class, spec_opts)
-                    setattr(self.hook, name, hc)
+                    with self._commit_lock:
+                        setattr(self.hook, name, hc)
                 else:
                     # Plugins registered this hook without knowing the spec.
                     hc.set_specification(module_or_class, spec_opts)
@@ -350,6 +472,89 @@ class PluginManager:
             raise ValueError(
                 f"did not find any {self.project_name!r} hooks in {module_or_class!r}"
             )
+
+    def _add_hookspecs_atomic(self, module_or_class: _Namespace) -> None:
+        """Install all hook specifications of ``module_or_class`` as one
+        indivisible batch. See :meth:`add_hookspecs` with ``atomic=True``."""
+        # Discovery runs without any lock: user code in
+        # ``parse_hookspec_opts`` or in the namespace's ``__getattr__`` may
+        # block without stalling hook calls, ``check_pending()`` or unrelated
+        # registrations, unregistrations and installs.
+        discovered: list[tuple[str, HookspecOpts]] = []
+        for name in dir(module_or_class):
+            spec_opts = self.parse_hookspec_opts(module_or_class, name)
+            if spec_opts is not None:
+                discovered.append((name, spec_opts))
+        if not discovered:
+            raise ValueError(
+                f"did not find any {self.project_name!r} hooks in {module_or_class!r}"
+            )
+
+        while True:
+            # Validation: build the candidate specifications and verify the
+            # implementations registered so far against them. Nothing is
+            # mutated in this phase, and no lock is held while running user
+            # code (for example the warnings verification may emit).
+            plan: list[_AtomicSpecPlan] = []
+            for name, spec_opts in discovered:
+                candidate = HookSpec(module_or_class, name, spec_opts)
+                caller: HookCaller | None = getattr(self.hook, name, None)
+                if caller is None:
+                    new_caller = HookCaller(name, self._hookexec)
+                    # Not published yet: no lock needed.
+                    new_caller._set_specification_locked(candidate)
+                    plan.append(_AtomicSpecPlan(name, candidate, None, new_caller, 0))
+                    continue
+                with caller._history_lock:
+                    installed = caller.spec
+                    hookimpls = caller.get_hookimpls()
+                    version = caller._state_version
+                if installed is not None:
+                    raise ValueError(
+                        f"Hook {installed.name!r} is already registered "
+                        f"within namespace {installed.namespace}"
+                    )
+                for hookimpl in hookimpls:
+                    self._verify_hookimpl(name, candidate, hookimpl)
+                plan.append(_AtomicSpecPlan(name, candidate, caller, None, version))
+
+            # Commit: re-check that everything validated above still holds
+            # and publish the whole batch. Only bookkeeping runs here, never
+            # user code, so the commit neither waits for in-flight hook
+            # calls nor blocks unrelated operations for more than these few
+            # memory operations.
+            with self._commit_lock:
+                callers = sorted(
+                    (item.caller for item in plan if item.caller is not None),
+                    key=id,
+                )
+                with contextlib.ExitStack() as stack:
+                    for caller in callers:
+                        stack.enter_context(caller._history_lock)
+                    stale = False
+                    for item in plan:
+                        if getattr(self.hook, item.name, None) is not item.caller:
+                            stale = True
+                            break
+                        if (
+                            item.caller is not None
+                            and item.caller._state_version != item.version
+                        ):
+                            stale = True
+                            break
+                    if not stale:
+                        for item in plan:
+                            if item.caller is None:
+                                assert item.new_caller is not None
+                                setattr(self.hook, item.name, item.new_caller)
+                            else:
+                                item.caller._set_specification_locked(item.candidate)
+                        return
+            # The state changed between validation and commit: a
+            # registration, unregistration or another install was ordered in
+            # between. Re-validate against the fresh state and retry, so the
+            # batch always covers exactly the implementations registered
+            # before its commit point.
 
     def parse_hookspec_opts(
         self, module_or_class: _Namespace, name: str
@@ -405,31 +610,42 @@ class PluginManager:
         return None
 
     def _verify_hook(self, hook: HookCaller, hookimpl: HookImpl) -> None:
-        if hook.is_historic() and (hookimpl.hookwrapper or hookimpl.wrapper):
+        assert hook.spec is not None
+        self._verify_hookimpl(hook.name, hook.spec, hookimpl)
+
+    def _verify_hookimpl(
+        self, hook_name: str, spec: HookSpec, hookimpl: HookImpl
+    ) -> None:
+        """Verify one hook implementation against a hook specification.
+
+        The specification is passed explicitly (rather than read off a hook
+        caller) so it can also be used for candidates which have not been
+        installed yet.
+        """
+        if spec.opts.get("historic") and (hookimpl.hookwrapper or hookimpl.wrapper):
             raise PluginValidationError(
                 hookimpl.plugin,
-                f"Plugin {hookimpl.plugin_name!r}\nhook {hook.name!r}\n"
+                f"Plugin {hookimpl.plugin_name!r}\nhook {hook_name!r}\n"
                 "historic incompatible with yield/wrapper/hookwrapper",
             )
 
-        assert hook.spec is not None
-        if hook.spec.warn_on_impl:
-            _warn_for_function(hook.spec.warn_on_impl, hookimpl.function)
+        if spec.warn_on_impl:
+            _warn_for_function(spec.warn_on_impl, hookimpl.function)
 
         # positional arg checking
-        notinspec = set(hookimpl.argnames) - set(hook.spec.argnames)
+        notinspec = set(hookimpl.argnames) - set(spec.argnames)
         if notinspec:
             raise PluginValidationError(
                 hookimpl.plugin,
-                f"Plugin {hookimpl.plugin_name!r} for hook {hook.name!r}\n"
+                f"Plugin {hookimpl.plugin_name!r} for hook {hook_name!r}\n"
                 f"hookimpl definition: {_formatdef(hookimpl.function)}\n"
                 f"Argument(s) {notinspec} are declared in the hookimpl but "
                 "can not be found in the hookspec",
             )
 
-        if hook.spec.warn_on_impl_args:
+        if spec.warn_on_impl_args:
             for hookimpl_argname in hookimpl.argnames:
-                argname_warning = hook.spec.warn_on_impl_args.get(hookimpl_argname)
+                argname_warning = spec.warn_on_impl_args.get(hookimpl_argname)
                 if argname_warning is not None:
                     _warn_for_function(argname_warning, hookimpl.function)
 
@@ -438,7 +654,7 @@ class PluginManager:
         ) and not inspect.isgeneratorfunction(hookimpl.function):
             raise PluginValidationError(
                 hookimpl.plugin,
-                f"Plugin {hookimpl.plugin_name!r} for hook {hook.name!r}\n"
+                f"Plugin {hookimpl.plugin_name!r} for hook {hook_name!r}\n"
                 f"hookimpl definition: {_formatdef(hookimpl.function)}\n"
                 "Declared as wrapper=True or hookwrapper=True "
                 "but function is not a generator function",
@@ -447,7 +663,7 @@ class PluginManager:
         if hookimpl.wrapper and hookimpl.hookwrapper:
             raise PluginValidationError(
                 hookimpl.plugin,
-                f"Plugin {hookimpl.plugin_name!r} for hook {hook.name!r}\n"
+                f"Plugin {hookimpl.plugin_name!r} for hook {hook_name!r}\n"
                 f"hookimpl definition: {_formatdef(hookimpl.function)}\n"
                 "The wrapper=True and hookwrapper=True options are mutually exclusive",
             )
@@ -456,10 +672,11 @@ class PluginManager:
         """Verify that all hooks which have not been verified against a
         hook specification are optional, otherwise raise
         :exc:`PluginValidationError`."""
-        for name in self.hook.__dict__:
+        # Iterate over a snapshot: a concurrent registration or specification
+        # install may attach new callers to the relay while this runs.
+        for name, hook in list(self.hook.__dict__.items()):
             if name[0] == "_":
                 continue
-            hook: HookCaller = getattr(self.hook, name)
             if not hook.has_spec():
                 for hookimpl in hook.get_hookimpls():
                     if not hookimpl.optionalhook:
@@ -517,7 +734,9 @@ class PluginManager:
         if self.get_name(plugin) is None:
             return None
         hookcallers = []
-        for hookcaller in self.hook.__dict__.values():
+        # Iterate over a snapshot: a concurrent registration or specification
+        # install may attach new callers to the relay while this runs.
+        for hookcaller in list(self.hook.__dict__.values()):
             for hookimpl in hookcaller.get_hookimpls():
                 if hookimpl.plugin is plugin:
                     hookcallers.append(hookcaller)
