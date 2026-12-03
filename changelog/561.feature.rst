@@ -1,0 +1,13 @@
+Add the ``veto=True`` option to ``HookspecMarker``. A veto hook returns a
+plain boolean verdict: every registered and temporary ordinary implementation
+casts one vote in call order (``None`` abstains, literal ``True`` approves
+only when cast by a registered implementation, and ``False``, any other
+non-``None`` value or a raised ``Exception`` rejects while collection
+continues). Approval requires at least one registered ordinary ``True`` vote
+and no rejection. Wrapper and old-style hookwrapper layers receive the current
+sticky verdict at ``yield`` and a layer whose result is not literal ``True``
+or which raises an ``Exception`` rejects the call permanently, so outer
+wrappers and ``add_hookcall_monitoring`` ``after`` rewrites cannot turn a
+rejection into approval. ``veto=True`` cannot be combined with
+``firstresult=True`` or ``historic=True`` and raises ``ValueError``; hooks
+without the option keep their previous behavior.

@@ -623,6 +623,72 @@ Note that all hook wrappers are still invoked with the first result.
 
 Also see the :ref:`pytest:firstresult` section in the ``pytest`` docs.
 
+.. _veto:
+
+Veto verdict hooks
+^^^^^^^^^^^^^^^^^^
+A hookspec can be marked with ``veto=True`` to turn the hook into a collective
+security or policy check. Instead of returning a list of results (or the
+first non-``None`` result), the call returns a plain boolean verdict:
+``True`` means the check is allowed to proceed, ``False`` means it was vetoed.
+
+.. code-block:: python
+
+    @hookspec(veto=True)
+    def authorize(self, user, action):
+        """Return True to allow, or a veto ballot to deny."""
+
+Every participating implementation casts exactly one vote, in the usual hook
+call order, and all votes are collected even after a rejection:
+
+- Returning the literal ``True`` is an approval vote. Only a **registered
+  ordinary** implementation (not a wrapper and not a temporary function passed
+  to :meth:`~pluggy.HookCaller.call_extra`) can establish approval.
+- Returning ``None`` is an abstention.
+- Returning ``False``, or any other value that is not the literal ``True``
+  (including ``0``, ``1``, strings and other objects), is a rejection.
+- Raising an :class:`Exception` is a rejection vote; the remaining
+  implementations still run. A :class:`BaseException` that is not an
+  :class:`Exception` (such as :class:`SystemExit` or
+  :class:`KeyboardInterrupt`) keeps the usual propagation behavior.
+
+The call returns ``True`` only when at least one registered ordinary
+implementation voted ``True`` **and** no vote or wrapper layer rejected the
+call. Consequently a hook with no approving registered implementation always
+returns ``False`` -- a secure default of denial. Temporary functions supplied
+through :meth:`~pluggy.HookCaller.call_extra` can veto a call (their ``False``,
+non-boolean or raising ballot is counted), but a temporary function returning
+``True`` can never approve a call on its own. The same voting rules apply to a
+call made through a caller returned by
+:meth:`~pluggy.PluginManager.subset_hook_caller`, so excluded plugins simply do
+not participate.
+
+Wrappers keep their usual enter/yield/teardown protocol. After the ``yield``
+they receive the current sticky verdict as a boolean (old-style
+``hookwrapper`` implementations read it through
+:class:`~pluggy.Result` with ``outcome.get_result()``). When a wrapper layer
+finishes normally with a result that is not the literal ``True``, or raises
+an :class:`Exception`, the call is rejected. The rejection is sticky: an outer
+wrapper returning ``True`` afterwards cannot restore approval. If a wrapper
+raises before its first ``yield``, starting further implementations stops and
+the wrappers already entered still run their post-yield blocks, exactly as
+for ordinary hooks.
+
+Call monitoring registered with
+:meth:`~pluggy.PluginManager.add_hookcall_monitoring` is invoked as usual for
+veto hooks as well. Each ``after`` callback receives a
+:class:`~pluggy.Result` whose ``get_result()`` initially returns the verdict
+after all wrapper teardowns; a callback's rewrites of that ``Result`` (for
+example ``force_result(True)``) only affect the callback itself and cannot
+change the boolean verdict returned to the caller or to outer monitoring
+layers. Exceptions raised by ``before`` or ``after`` propagate as they do for
+any other hook.
+
+``veto=True`` cannot be combined with ``firstresult=True`` or
+``historic=True``; declaring either combination raises :exc:`ValueError`.
+Hooks without ``veto=True`` keep the standard result-list (or first-result)
+behavior unchanged.
+
 .. _historic:
 
 Historic hooks

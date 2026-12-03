@@ -34,7 +34,7 @@ _F = TypeVar("_F", bound=Callable[..., object])
 _Namespace = Union[ModuleType, type]
 _Plugin = object
 _HookExec = Callable[
-    [str, Sequence["HookImpl"], Mapping[str, object], bool],
+    [str, Sequence["HookImpl"], Mapping[str, object], bool, bool],
     Union[object, list[object]],
 ]
 _HookImplFunction = Callable[..., Union[_T, Generator[None, Result[_T], None]]]
@@ -47,6 +47,9 @@ class HookspecOpts(TypedDict):
     firstresult: bool
     #: Whether the hook is :ref:`historic <historic>`.
     historic: bool
+    #: Whether the hook is a :ref:`veto verdict hook <veto>`, whose call
+    #: returns a boolean decision aggregated from every implementation.
+    veto: bool
     #: Whether the hook's historic calls are :ref:`scoped to audiences
     #: <scoped_history>`.
     scoped_history: bool
@@ -100,6 +103,7 @@ class HookspecMarker:
         function: _F,
         firstresult: bool = False,
         historic: bool = False,
+        veto: bool = False,
         scoped_history: bool = False,
         warn_on_impl: Warning | None = None,
         warn_on_impl_args: Mapping[str, Warning] | None = None,
@@ -111,6 +115,7 @@ class HookspecMarker:
         function: None = ...,
         firstresult: bool = ...,
         historic: bool = ...,
+        veto: bool = ...,
         scoped_history: bool = ...,
         warn_on_impl: Warning | None = ...,
         warn_on_impl_args: Mapping[str, Warning] | None = ...,
@@ -121,6 +126,7 @@ class HookspecMarker:
         function: _F | None = None,
         firstresult: bool = False,
         historic: bool = False,
+        veto: bool = False,
         scoped_history: bool = False,
         warn_on_impl: Warning | None = None,
         warn_on_impl_args: Mapping[str, Warning] | None = None,
@@ -139,6 +145,15 @@ class HookspecMarker:
         :param historic:
             If ``True``, every call to the hook will be memorized and replayed
             on plugins registered after the call was made. See :ref:`historic`.
+
+        :param veto:
+            If ``True``, the hook is a :ref:`veto verdict hook <veto>`: every
+            registered and temporary implementation casts one boolean vote
+            and the call returns a literal ``True`` only when at least one
+            registered ordinary implementation returned ``True`` and no vote
+            or wrapper layer rejected the call. A rejection is sticky and
+            cannot be undone by outer wrappers or call monitoring rewrites.
+            Cannot be combined with ``firstresult`` or ``historic``.
 
         :param scoped_history:
             If ``True``, historic calls carry an ``audience`` name and are only
@@ -161,6 +176,10 @@ class HookspecMarker:
         def setattr_hookspec_opts(func: _F) -> _F:
             if historic and firstresult:
                 raise ValueError("cannot have a historic firstresult hook")
+            if veto and firstresult:
+                raise ValueError("cannot have a veto firstresult hook")
+            if veto and historic:
+                raise ValueError("cannot have a veto historic hook")
             if scoped_history and not historic:
                 raise ValueError(
                     "scoped_history can only be enabled on a historic hook"
@@ -168,6 +187,7 @@ class HookspecMarker:
             opts: HookspecOpts = {
                 "firstresult": firstresult,
                 "historic": historic,
+                "veto": veto,
                 "scoped_history": scoped_history,
                 "warn_on_impl": warn_on_impl,
                 "warn_on_impl_args": warn_on_impl_args,
@@ -415,6 +435,7 @@ class _ScopedCallHistoryEntry(NamedTuple):
     excluded_plugins: frozenset[_Plugin]
     delivered_tokens: frozenset[int]
 
+
 class HookCaller:
     """A caller of all registered implementations of a hook specification."""
 
@@ -571,8 +592,11 @@ class HookCaller:
         )
         self._verify_all_args_are_provided(kwargs)
         firstresult = self.spec.opts.get("firstresult", False) if self.spec else False
+        veto = self.spec.opts.get("veto", False) if self.spec else False
         # Copy because plugins may register other plugins during iteration (#438).
-        return self._hookexec(self.name, self._hookimpls.copy(), kwargs, firstresult)
+        return self._hookexec(
+            self.name, self._hookimpls.copy(), kwargs, firstresult, veto
+        )
 
     def call_historic(
         self,
@@ -643,7 +667,7 @@ class HookCaller:
         # Historizing hooks don't return results.
         # Remember firstresult isn't compatible with historic.
         # Copy because plugins may register other plugins during iteration (#438).
-        res = self._hookexec(self.name, hookimpls, kwargs, False)
+        res = self._hookexec(self.name, hookimpls, kwargs, False, False)
         if result_callback is None:
             return
         if isinstance(res, list):
@@ -682,7 +706,8 @@ class HookCaller:
                 i -= 1
             hookimpls.insert(i + 1, hookimpl)
         firstresult = self.spec.opts.get("firstresult", False) if self.spec else False
-        return self._hookexec(self.name, hookimpls, kwargs, firstresult)
+        veto = self.spec.opts.get("veto", False) if self.spec else False
+        return self._hookexec(self.name, hookimpls, kwargs, firstresult, veto)
 
     def _maybe_apply_history(self, method: HookImpl) -> None:
         """Apply call history to a new hookimpl if it is marked as historic."""
@@ -693,7 +718,7 @@ class HookCaller:
             return
         assert self._call_history is not None
         for kwargs, result_callback in self._call_history:
-            res = self._hookexec(self.name, [method], kwargs, False)
+            res = self._hookexec(self.name, [method], kwargs, False, False)
             if res and result_callback is not None:
                 # XXX: remember firstresult isn't compat with historic
                 assert isinstance(res, list)
@@ -733,7 +758,7 @@ class HookCaller:
                     continue
                 # Hook execution happens without the lock: a stuck replay
                 # does not block other threads from publishing new calls.
-                res = self._hookexec(self.name, [method], entry.kwargs, False)
+                res = self._hookexec(self.name, [method], entry.kwargs, False, False)
                 if res and entry.result_callback is not None:
                     assert isinstance(res, list)
                     entry.result_callback(res[0])

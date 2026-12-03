@@ -114,10 +114,11 @@ class PluginManager:
         methods: Sequence[HookImpl],
         kwargs: Mapping[str, object],
         firstresult: bool,
+        veto: bool = False,
     ) -> object | list[object]:
         # called from all hookcaller instances.
         # enable_tracing will set its own wrapping function at self._inner_hookexec
-        return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+        return self._inner_hookexec(hook_name, methods, kwargs, firstresult, veto)
 
     def register(
         self,
@@ -545,12 +546,33 @@ class PluginManager:
             hook_impls: Sequence[HookImpl],
             caller_kwargs: Mapping[str, object],
             firstresult: bool,
+            veto: bool = False,
         ) -> object | list[object]:
             before(hook_name, hook_impls, caller_kwargs)
-            outcome = Result.from_call(
-                lambda: oldcall(hook_name, hook_impls, caller_kwargs, firstresult)
-            )
+            # The verdict produced by a veto call loop is sticky and is the
+            # canonical result. Keep it aside so an ``after`` callback's
+            # Result rewrites stay local to that callback (and to nested
+            # monitoring layers' own outcomes) and cannot change the verdict
+            # returned to the hook caller.
+            canonical_result: object | list[object] | None = None
+
+            def invoke_oldcall() -> object | list[object]:
+                nonlocal canonical_result
+                result = oldcall(
+                    hook_name,
+                    hook_impls,
+                    caller_kwargs,
+                    firstresult,
+                    veto,
+                )
+                canonical_result = result
+                return result
+
+            outcome = Result.from_call(invoke_oldcall)
             after(outcome, hook_name, hook_impls, caller_kwargs)
+            if veto and outcome.exception is None:
+                assert canonical_result is not None
+                return canonical_result
             return outcome.get_result()
 
         self._inner_hookexec = traced_hookexec
